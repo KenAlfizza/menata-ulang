@@ -22,49 +22,51 @@ import { PlayerTrack, RepeatMode } from "@/types/player.ts";
  */
 interface PlayerContextValue {
     // State
-    tracks: PlayerTrack[];
-    currentTrack: PlayerTrack | null;
-    currentIndex: number;
-    isActive: boolean;
+    audioRef: RefObject<HTMLAudioElement | null>;
+
     isPlaying: boolean;
-    currentTime: number;
-    duration: number;
+    playingTrack: PlayerTrack | null;
+    playingTrackTime: number;
+    playingTrackDuration: number;
+
+    isPlayingPlaylist: boolean;
+    isViewPlaylist: boolean;
+    playlistTracks: PlayerTrack[];
+    playlistPlayingTrackIndex: number;
+
     volume: number;
     isMuted: boolean;
+    
     isShuffled: boolean;
     repeatMode: RepeatMode;
-    audioRef: RefObject<HTMLAudioElement | null>;
+    
+    isActive: boolean;
     isVisible: boolean;
-    isViewPlaylist: boolean;
-
+    
     // Actions (State Modifiers)
     buildPlayerTrack: (track: ExplorePodcastRecord | ExplorePodcastSummary) => PlayerTrack;
     
-    playTrack: (track: PlayerTrack, options?: { autoplay?: boolean }) => void;
-    playTrackKeepPlaylist: (track: PlayerTrack) => void;
+    playTrack: (track: PlayerTrack, autoplay?: boolean) => void;
 
-    loadTrack: (track: PlayerTrack) => void;
+    playPlaylist: (startIndex?: number) => void;
+    setPlaylist: (playlist: PlayerTrack[]) => void;
+    addToPlaylist: (newTrack: PlayerTrack) => void;
+    addToPlaylistNext: (newTrack: PlayerTrack) => void;
+    clearPlaylist: () => void;
+    nextPlaylist: () => PlayerTrack | null;
+    previousPlaylist: () => PlayerTrack | null;
+
     togglePlayPause: () => void;
-    next: () => PlayerTrack | null;
-    previous: () => PlayerTrack | null;
     seek: (time: number) => void;
     setIsSeeking: (seeking: boolean) => void;
     setVolume: (volume: number) => void;
     toggleMute: () => void;
     toggleShuffle: () => void;
-    cycleRepeatMode: () => void;
-    closePlayer: () => void;
-    setVisibility: (value: boolean) => void;
-    
     toggleViewPlaylist: () => void;
-    playPlaylist: (startIndex?: number) => void;
-    setPlaylist: (playlist: PlayerTrack[]) => void;
-    
-    addToPlaylist: (newTrack: PlayerTrack) => void;
-    addToPlaylistNext: (newTrack: PlayerTrack) => void;
-
-    replacePlaylist: (tracks: PlayerTrack[], startIndex?: number) => void;
-    clearPlaylist: () => void;
+    cycleRepeatMode: () => void;
+    setVisibility: (value: boolean) => void;
+    toggleVisibility: () => void;
+    closePlayer: () => void;    
 }
 
 const PlayerContext = createContext<PlayerContextValue | null>(null);
@@ -75,15 +77,24 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     // --- Refs ---
     const audioRef = useRef<HTMLAudioElement>(null);
     const isSeekingRef = useRef(false); // Tracks user interaction to prevent time jumps during drag
-    const pendingAutoPlayRef = useRef(true); // Controls if a track change should automatically start playback
 
     // --- State ---
-    const [tracks, setTracks] = useState<PlayerTrack[]>([]);
-    const [currentIndex, setCurrentIndex] = useState(0);
+    
+    // Single playing track states
+    const [playingTrack, setPlayingTrack] = useState<PlayerTrack | null>(null);
+    const [playingTrackTime, setPlayingTrackTime] = useState(0);
+    const [playingTrackDuration, setPlayingTrackDuration] = useState(0);
+
+    // Playlist states
+    const [isPlayingPlaylist, setIsPlayingPlaylist] = useState(false); // Is the player currently playing playlist
+    const [playlistTracks, setPlaylistTracks] = useState<PlayerTrack[]>([]);
+    const [playlistPlayingTrackIndex, setPlaylistPlayingTrackIndex] = useState(0);
+    
+    // Next Up states (TODO)
+
+    // Player states
     const [isActive, setIsActive] = useState(false); // Is the player currently the active view?
     const [isPlaying, setIsPlaying] = useState(false);
-    const [currentTime, setCurrentTime] = useState(0);
-    const [duration, setDuration] = useState(0);
     const [volume, setVolumeState] = useState(0.8);
     const [previousVolume, setPreviousVolume] = useState(0.8); // Stores last volume before mute
     const [isMuted, setIsMuted] = useState(false);
@@ -91,42 +102,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const [repeatMode, setRepeatMode] = useState<RepeatMode>("off");
     const [isVisible, setIsVisible] = useState(true);
     const [isViewPlaylist, setIsViewPlaylist] = useState(false);
-
-    // Derived state: Get the current track object safely
-    const currentTrack = tracks[currentIndex] ?? null;
-
-    // --- Effects ---
-
-    /**
-     * Effect: Handles reloading the audio element when the source changes.
-     * Triggers: When currentTrack.src changes.
-     * Logic:
-     * 1. Check if the audio element exists and the track exists.
-     * 2. If the src hasn't changed, do nothing (optimization).
-     * 3. Update src, load, reset time/duration.
-     * 4. Check the 'pendingAutoPlayRef' flag to decide whether to play immediately.
-     * 5. Reset the flag for the next load so subsequent changes default to autoplay.
-     */
-    useEffect(() => {
-        const audio = audioRef.current;
-        if (!audio || !currentTrack) return;
-        if (audio.src === currentTrack.src) return;
-
-        audio.src = currentTrack.src;
-        audio.load();
-        setCurrentTime(0);
-        setDuration(currentTrack.duration ?? 0);
-
-        const shouldAutoPlay = pendingAutoPlayRef.current;
-        pendingAutoPlayRef.current = true;
-
-        if (shouldAutoPlay) {
-            audio.play().catch(() => setIsPlaying(false));
-            setIsPlaying(true);
-        } else {
-            setIsPlaying(false);
-        }
-    }, [currentTrack?.src]);
 
     /**
      * Effect: Synchronizes the HTMLAudioElement volume and mute state with React state.
@@ -138,67 +113,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         audio.volume = isMuted ? 0 : volume;
     }, [volume, isMuted]);
 
-    // --- Core Actions ---
-
-    /**
-     * Plays a specific track.
-     * Options:
-     * - autoplay: If true (default), the track will start playing immediately.
-     *             If false, it will load but pause, waiting for user interaction.
-     * Behavior:
-     * - If the track already exists in the playlist, it moves to that index.
-     * - If not, it resets the playlist to contain only this track.
-     */
-    const playTrack = useCallback((track: PlayerTrack, options?: { autoplay?: boolean }) => {
-        const autoplay = options?.autoplay ?? true;
-        pendingAutoPlayRef.current = autoplay;
-
-        setTracks((prev) => {
-            const existingIndex = prev.findIndex((t) => t.id === track.id);
-            if (existingIndex !== -1) {
-                setCurrentIndex(existingIndex);
-                // Track already loaded; start playback if autoplay is requested
-                if (autoplay) {
-                    const audio = audioRef.current;
-                    if (audio) {
-                        audio.play().catch(() => setIsPlaying(false));
-                        setIsPlaying(true);
-                    }
-                }
-                return prev;
-            }
-            // New track: Create a new playlist with just this track
-            setCurrentIndex(0);
-            return [track];
-        });
-        setIsActive(true);
-    }, []);
-
-    /**
-     * Loads a track into the player without starting playback.
-     * Useful when transitioning between views (e.g., loading an album cover)
-     * before the user explicitly clicks play.
-     */
-    const loadTrack = useCallback((track: PlayerTrack) => {
-        playTrack(track, { autoplay: false });
-    }, [playTrack]);
-
-    /**
-     * Toggles play/pause state.
-     * Handles both HTML5 API play() and pause() methods.
-     */
-    const togglePlayPause = useCallback(() => {
-        const audio = audioRef.current;
-        if (!audio) return;
-        if (isPlaying) {
-            audio.pause();
-            setIsPlaying(false);
-        } else {
-            audio.play().catch(() => setIsPlaying(false));
-            setIsPlaying(true);
-        }
-    }, [isPlaying]);
-
+    // --- Helpers ---
     /**
      * Converts a raw PodcastRecord object into a PlayerTrack object.
      * Handles nullish coalescing for optional fields.
@@ -223,160 +138,128 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         };
     }
 
+    // --- Core Actions ---
+
+    /**
+     * Plays a specific track.
+     *
+     * Loads the track's src into the audio element
+     *
+     * @param track - The track to play.
+     * @param autoplay - If true (default), starts playback immediately.
+     *                   If false, loads the track but leaves it paused.
+     */
+    const playTrack = useCallback((track: PlayerTrack, autoplay = true) => {
+        setPlayingTrack(track);
+        setIsActive(true);
+        setIsPlayingPlaylist(false);
+
+        const audio = audioRef.current;
+        if (!audio) return;
+
+        if (audio.src !== track.src) {
+            audio.src = track.src;
+            audio.load();
+            setPlayingTrackTime(0);
+            setPlayingTrackDuration(track.duration ?? 0);
+        }
+
+        setIsPlaying(autoplay);
+        if (autoplay) {
+            audio.play().catch(() => setIsPlaying(false));
+        } else {
+            audio.pause();
+        }
+    }, []);
+
     // --- Playlist Management ---
 
     /**
      * Replaces the entire playlist of tracks.
      * Does not automatically play the new playlist unless explicitly told to via playPlaylist.
+     * Usage: When visiting a playlist page, set the playlist to contain the playlist tracks before playing
      */
-    const setPlaylist = useCallback((playlist: PlayerTrack[]) => {
-        setTracks(playlist);
-        return playlist;
+    const setPlaylist = useCallback((tracks: PlayerTrack[]) => {
+        setPlaylistTracks(tracks);
     }, []);
 
     /**
      * Starts playing the playlist from a specific index.
-     * Defaults to index 0 if not provided.
-     * Resets the autoplay flag to true for subsequent track changes.
+     * Defaults to index 0 if not provided. Index is clamped to a valid
+     * position within the current playlist.
      */
     const playPlaylist = useCallback((startIndex = 0) => {
-        pendingAutoPlayRef.current = true;
-        setCurrentIndex(
-            Math.min(Math.max(startIndex, 0), Math.max(tracks.length - 1, 0))
-        );
-        setIsActive(true);
-    }, [tracks.length]);
+        if (playlistTracks.length === 0) return;
 
-    /**
-     * Replaces the playlist and starts playing from the specified index.
-     */
-    const replacePlaylist = useCallback((newTracks: PlayerTrack[], startIndex = 0) => {
-        setPlaylist(newTracks);
-        pendingAutoPlayRef.current = true;
-        setCurrentIndex(
-            Math.min(Math.max(startIndex, 0), Math.max(newTracks.length - 1, 0))
-        );
+        const clampedIndex = Math.min(Math.max(startIndex, 0), playlistTracks.length - 1);
+        setPlaylistPlayingTrackIndex(clampedIndex);
+        playTrack(playlistTracks[clampedIndex]);
         setIsActive(true);
-    }, [setPlaylist]);
+        setIsPlayingPlaylist(true);
+
+    }, [playlistTracks, playTrack]);
 
     /**
      * Clears the existing playlist, leaving only the currently active track as the sole entry.
      * Resets the current index to 0 explicitly.
      */
     const clearPlaylist = useCallback(() => {
-        if (!currentTrack) return;
+        if (!playingTrack) return;
         
         // Atomically set tracks to just the current track and force index to 0
-        setTracks([currentTrack]);
-        setCurrentIndex(0);
-    }, [currentTrack]);
-    
-    /**
-     * Plays a track with an optional full playlist queue and starting index.
-     */
-    const playTrackInPlaylist = useCallback((track: PlayerTrack, queue?: PlayerTrack[], startIndex?: number) => {
-        pendingAutoPlayRef.current = true;
+        setPlaylistTracks([playingTrack]);
+        setPlaylistPlayingTrackIndex(0);
+    }, [playingTrack]);
 
-        if (queue && queue.length > 0) {
-            const index = startIndex ?? queue.findIndex((t) => t.id === track.id);
-            replacePlaylist(queue, index >= 0 ? index : 0);
-            return;
-        }
-
-        // No queue provided: don't blindly replace the playlist.
-        // If the track is already part of the current playlist, just switch to it.
-        setTracks((prev) => {
-            const existingIndex = prev.findIndex((t) => t.id === track.id);
-            if (existingIndex !== -1) {
-                setCurrentIndex(existingIndex);
-                return prev; // keep the rest of the playlist intact
-            }
-            // Genuinely new track with no context — fall back to single-item playlist
-            setCurrentIndex(0);
-            return [track];
-        });
-        setIsActive(true);
-
-        const audio = audioRef.current;
-        if (audio && audio.src === track.src) {
-            audio.currentTime = 0;
-            audio.play().catch(() => setIsPlaying(false));
-            setIsPlaying(true);
-        }
-    }, [replacePlaylist]);
-
-    /**
-     * Play newly selected track but keep the existing playlist
-     * Behaviour:
-     * - It will replace playlist with the selected track first followed by the existing playlist
-     */
-    const playTrackKeepPlaylist = useCallback((track: PlayerTrack) => {
-        pendingAutoPlayRef.current = true;
-        const newPlaylist = tracks.length > 0 ? [track, ...tracks] : [track];
-        replacePlaylist(newPlaylist, 0);
-        setIsActive(true);
-    }, [replacePlaylist, tracks]);
-    
     /**
      * Moves to the next track in the playlist.
      * Behavior:
      * - If shuffled: Picks a random index different from the current one.
      * - If not shuffled: Increments index cyclically.
+     * Returns the new track, or null if the playlist is empty.
      */
-    const next = useCallback(() => {
-        if (tracks.length === 0) return null;
-        pendingAutoPlayRef.current = true;
+    const nextPlaylist = useCallback(() => {
+        if (playlistTracks.length === 0) return null;
 
         let nextIndex: number;
         if (isShuffled) {
-            nextIndex = Math.floor(Math.random() * tracks.length);
-            // Ensure the next track isn't the same as the current one
-            if (tracks.length > 1) {
-                while (nextIndex === currentIndex) {
-                    nextIndex = Math.floor(Math.random() * tracks.length);
+            nextIndex = Math.floor(Math.random() * playlistTracks.length);
+            if (playlistTracks.length > 1) {
+                while (nextIndex === playlistPlayingTrackIndex) {
+                    nextIndex = Math.floor(Math.random() * playlistTracks.length);
                 }
             }
         } else {
-            nextIndex = (currentIndex + 1) % tracks.length;
+            nextIndex = (playlistPlayingTrackIndex + 1) % playlistTracks.length;
         }
 
-        setCurrentIndex(nextIndex);
-
-        const audio = audioRef.current;
-        if (audio) {
-            audio.currentTime = 0;
-            setCurrentTime(0);
-        }
-
-        return tracks[nextIndex];
-    }, [tracks, isShuffled, currentIndex]);
+        playPlaylist(nextIndex);
+        return playlistTracks[nextIndex];
+    }, [playlistTracks, isShuffled, playlistPlayingTrackIndex, playPlaylist]);
 
     /**
      * Moves to the previous track in the playlist.
      * Behavior:
      * - If more than 3 seconds have passed in the current track, restarts it (0:00).
      * - Otherwise, moves to the previous index cyclically.
+     * Returns the new track, or null if the playlist is empty or the current
+     * track was simply restarted.
      */
-    const previous = useCallback(() => {
-        if (tracks.length === 0) return null;
+    const previousPlaylist = useCallback(() => {
+        if (playlistTracks.length === 0) return null;
+
         const audio = audioRef.current;
         if (audio && audio.currentTime > 3) {
             audio.currentTime = 0;
-            setCurrentTime(0);
+            setPlayingTrackTime(0);
             return null;
         }
 
-        pendingAutoPlayRef.current = true;
-        const newIndex = (currentIndex - 1 + tracks.length) % tracks.length;
-        setCurrentIndex(newIndex);
+        const newIndex = (playlistPlayingTrackIndex - 1 + playlistTracks.length) % playlistTracks.length;
+        playPlaylist(newIndex);
 
-        if (audio) {
-            audio.currentTime = 0;
-            setCurrentTime(0);
-        }
-
-        return tracks[newIndex];
-    }, [tracks, currentIndex]);
+        return playlistTracks[newIndex];
+    }, [playlistTracks, playlistPlayingTrackIndex, playPlaylist]);
 
     /**
      * Handles the 'ended' event of the audio track.
@@ -393,22 +276,48 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             }
             return;
         }
-        const isLastTrack = currentIndex === tracks.length - 1;
-        if (isLastTrack && repeatMode === "off" && !isShuffled) {
-            setIsPlaying(false);
+        if (isPlayingPlaylist) {
+            const isLastTrack = playlistPlayingTrackIndex === playlistTracks.length - 1;
+            if (isLastTrack && repeatMode === "off" && !isShuffled) {
+                setIsPlaying(false);
+                return;
+            }
+            nextPlaylist();
             return;
         }
-        next();
-    }, [repeatMode, currentIndex, tracks.length, isShuffled, next]);
+
+        setIsPlaying(false);
+        return;
+        
+    }, [playlistTracks, isPlayingPlaylist, playlistPlayingTrackIndex, repeatMode, nextPlaylist]);
+
+    // --- Next Up ---
+    // -------------- TODO -------------- //
 
     // --- User Controls ---
+
+    /**
+     * Toggles play/pause state.
+     * Handles both HTML5 API play() and pause() methods.
+     */
+    const togglePlayPause = useCallback(() => {
+        const audio = audioRef.current;
+        if (!audio) return;
+        if (isPlaying) {
+            audio.pause();
+            setIsPlaying(false);
+        } else {
+            audio.play().catch(() => setIsPlaying(false));
+            setIsPlaying(true);
+        }
+    }, [isPlaying]);
 
     /**
      * Seeks to a specific timestamp.
      * Updates both React state and the underlying audio element.
      */
     const seek = useCallback((time: number) => {
-        setCurrentTime(time);
+        setPlayingTrackTime(time);
         if (audioRef.current) audioRef.current.currentTime = time;
     }, []);
 
@@ -460,18 +369,31 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             audio.removeAttribute("src");
             audio.load();
         }
+
+        // Player state
         setIsPlaying(false);
         setIsActive(false);
-        setTracks([]);
-        setCurrentIndex(0);
-        setCurrentTime(0);
-        setDuration(0);
+        setIsVisible(true);
+        setIsViewPlaylist(false);
+
+        // Single track state
+        setPlayingTrack(null);
+        setPlayingTrackTime(0);
+        setPlayingTrackDuration(0);
+
+        // Playlist state
+        setIsPlayingPlaylist(false);
+        setPlaylistTracks([]);
+        setPlaylistPlayingTrackIndex(0);
+
+        // Next Up state (TODO)
     }, []);
 
     const setVisibility = useCallback((value: boolean) => {
         setIsVisible(value);
     }, []);
 
+    const toggleVisibility = useCallback(() => setIsVisible((v) => !v), [])
     const toggleViewPlaylist = useCallback(() => setIsViewPlaylist((p) => !p), []);
 
     // --- Render ---
@@ -480,13 +402,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         <PlayerContext.Provider
             value={{
                 // State
-                tracks,
-                currentTrack,
-                currentIndex,
+                playlistTracks,
+                playingTrack,
+                playlistPlayingTrackIndex,
                 isActive,
                 isPlaying,
-                currentTime,
-                duration,
+                playingTrackTime,
+                playingTrackDuration,
+                isPlayingPlaylist,
                 volume,
                 isMuted,
                 isShuffled,
@@ -499,28 +422,25 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 buildPlayerTrack,
                 
                 playTrack,
-                playTrackKeepPlaylist,
                 
-                loadTrack,
                 setPlaylist,
                 playPlaylist,
                 addToPlaylist: (newTrack: PlayerTrack) => {
-                    setPlaylist([...tracks, newTrack]);
+                    setPlaylistTracks((prev) => [...prev, newTrack]);
                 },
                 addToPlaylistNext: (newTrack: PlayerTrack) => {
-                    setTracks((prev) => {
-                        const insertAt = currentIndex + 1;
+                    setPlaylistTracks((prev) => {
+                        const insertAt = playlistPlayingTrackIndex + 1;
                         const next = [...prev];
                         next.splice(insertAt, 0, newTrack);
                         return next;
                     });
                 },
-                replacePlaylist,
                 clearPlaylist,
+                nextPlaylist,
+                previousPlaylist,
 
                 togglePlayPause,
-                next,
-                previous,
                 seek,
                 setIsSeeking: (seeking: boolean) => {
                     isSeekingRef.current = seeking;
@@ -528,10 +448,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 setVolume,
                 toggleMute,
                 toggleShuffle,
-                cycleRepeatMode,
-                closePlayer,
-                setVisibility,
                 toggleViewPlaylist,
+                cycleRepeatMode,
+                setVisibility,
+                toggleVisibility,
+                closePlayer,
+                
             }}
         >
             {children}
@@ -539,9 +461,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 ref={audioRef}
                 // Only update React state during natural playback, not while user is seeking
                 onTimeUpdate={(e) => {
-                    if (!isSeekingRef.current) setCurrentTime(e.currentTarget.currentTime);
+                    if (!isSeekingRef.current) setPlayingTrackTime(e.currentTarget.currentTime);
                 }}
-                onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+                onLoadedMetadata={(e) => setPlayingTrackDuration(e.currentTarget.duration)}
                 onEnded={handleEnded}
                 onPlay={() => setIsPlaying(true)}
                 onPause={() => setIsPlaying(false)}
